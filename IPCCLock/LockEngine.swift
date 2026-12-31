@@ -34,6 +34,7 @@
 //
 
 import Foundation
+import CoreTelephony
 
 enum LockEngine {
 
@@ -59,6 +60,14 @@ enum LockEngine {
         "46009": "Unicom_cn.bundle",
         "46011": "ChinaTelecom_USIM_cn.bundle",
         "46015": "CBN_cn.bundle",
+        // Unitel 老挝（MCC 457 / MNC 03）：系统自带，x80 里没有
+        "45703": "Unitel_la.bundle",
+    ]
+
+    /// x80 数据包自带的 bundle（会复制到 iPhone/ 并打 5G 补丁）。
+    /// 不在这个集合里的（如 Unitel_la.bundle）一律走系统自带的 bundle，只建 symlink，不改写。
+    static let x80BundleNames: Set<String> = [
+        "CMCC_cn.bundle", "Unicom_cn.bundle", "ChinaTelecom_USIM_cn.bundle", "CBN_cn.bundle",
     ]
 
     static let carrierOptions: [(title: String, mccmnc: String)] = [
@@ -66,6 +75,7 @@ enum LockEngine {
         ("中国联通", "46001"),
         ("中国电信", "46011"),
         ("中国广电", "46015"),
+        ("Unitel（老挝）", "45703"),
     ]
 
     /// v2.8：分步开关（排查用）—— 每一项控制「一键锁定」流程里的一个步骤
@@ -224,6 +234,21 @@ enum LockEngine {
 
     // MARK: - 状态
 
+    /// 当前 SIM 的 CTCarrier 报告的 MCCMNC（用于自动检测时优先选真实卡）
+    static func currentSIMCarrierMCCMNC() -> String? {
+        let info = CTTelephonyNetworkInfo()
+        guard let subs = info.serviceSubscriberCellularProviders else { return nil }
+        for (_, c) in subs {
+            let mcc = c.mobileCountryCode ?? ""
+            var mnc = c.mobileNetworkCode ?? ""
+            if mnc.count == 1 { mnc = "0" + mnc }
+            guard mcc.count == 3, mnc.count == 2 else { continue }
+            let full = mcc + mnc
+            if bundleByMCCMNC[full] != nil { return full }
+        }
+        return nil
+    }
+
     static func detectMCCMNC() -> String? {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: overlayDir) else { return nil }
@@ -235,7 +260,9 @@ enum LockEngine {
                 candidates.append(p)
             }
         }
-        // QPE 双卡时 Overlay 里还会有小白卡(eSIM)的海外运营商文件，优先选 460 开头的国内卡
+        // 1) 和当前 SIM 的 CTCarrier 一致的最优先（双卡/残留 overlay 时不会选错）
+        if let cur = currentSIMCarrierMCCMNC(), candidates.contains(cur) { return cur }
+        // 2) 否则延续原逻辑：优先 460 开头的国内卡
         if let cn = candidates.first(where: { $0.hasPrefix("460") }) { return cn }
         return candidates.first
     }
@@ -259,6 +286,8 @@ enum LockEngine {
         } else {
             out.append("Overlay: 未检测到 device+carrier+ 文件")
         }
+        let unitelSys = systemBundleRoot + "/Unitel_la.bundle"
+        out.append("Unitel 系统 bundle: \(fm.fileExists(atPath: unitelSys) ? "存在" : "不存在（\(unitelSys)）")")
         out.append("QPE/Default.bundle: \(fm.fileExists(atPath: defaultBundlePath) ? "有" : "无")")
         return out
     }
@@ -530,7 +559,14 @@ enum LockEngine {
         let fm = FileManager.default
         var out = [base]
         if let e = fm.enumerator(atPath: base) {
-            for case let p as String in e { out.append(base + "/" + p) }
+            for case let p as String in e {
+                let full = base + "/" + p
+                // 符号链接本身不改权限（chmod 会顺着链接改到目标；指向 /System 的会失败）。
+                // 链接的父目录被锁成 0555 + uchg 后，链接同样无法被删除/替换。
+                let attrs = try? fm.attributesOfItem(atPath: full)
+                if (attrs?[.type] as? FileAttributeType) == .typeSymbolicLink { continue }
+                out.append(full)
+            }
         }
         return out
     }
@@ -589,7 +625,7 @@ enum LockEngine {
 
     // MARK: - 写入的公共后半段：改链 + QPE + overlay + 锁定
 
-    private static func commit(slot: Int, mccmnc: String, bundlePath: String?, options: Options, log: (String) -> Void) -> Bool {
+    private static func commit(slot: Int, mccmnc: String, bundlePath: String?, options: Options, log: (String) -> Void, systemBundle: Bool = false) -> Bool {
         if let bp = bundlePath {
             saveOriginal(slot: slot)
             let link = bundleLinks + "/Carrier\(slot)Bundle.bundle"
@@ -599,7 +635,9 @@ enum LockEngine {
             restoreOriginal(slot: slot, log: log)
         }
 
-        if options.qpe {
+        if systemBundle {
+            log("系统自带 bundle：跳过 QPE（不动 QPE/Default.bundle 和 CarrierDefault）")
+        } else if options.qpe {
             _ = installDefaultBundle(log: log)
         } else {
             log("跳过 QPE（Default.bundle / CarrierDefault）")
@@ -614,7 +652,11 @@ enum LockEngine {
             } else {
                 log("未找到 \(mccmnc) 的 Overlay 文件")
             }
-            _ = updateOverlays(mccmnc: mccmnc, log: log)
+            if systemBundle {
+                log("系统自带 bundle：只建 Overlay 链接，不改写 overlay 内容（保持系统原样）")
+            } else {
+                _ = updateOverlays(mccmnc: mccmnc, log: log)
+            }
         } else {
             log("跳过 Overlay（步骤开关已关）")
         }
@@ -642,6 +684,16 @@ enum LockEngine {
             log("未知 MCCMNC"); return false
         }
         log("目标: \(bundle) (mccmnc \(m))")
+
+        // 非 x80 bundle（如 Unitel_la.bundle）：系统自带，不复制、不改写，只把 symlink 指过去
+        if !x80BundleNames.contains(bundle) {
+            let sys = systemBundleRoot + "/" + bundle
+            guard FileManager.default.fileExists(atPath: sys) else {
+                log("系统里没有 \(bundle)（\(sys)）—— 无法锁定"); return false
+            }
+            log("系统自带 bundle: \(sys)（不复制、不修改 overrides / der.pri）")
+            return commit(slot: slot, mccmnc: m, bundlePath: sys, options: options, log: log, systemBundle: true)
+        }
 
         if options.bundle {
             guard let dst = installBundle(named: bundle, log: log) else { return false }
@@ -675,6 +727,11 @@ enum LockEngine {
             mccmnc = carrierOptions[carrierIndex - 1].mccmnc
         } else {
             mccmnc = detectMCCMNC() ?? ""
+        }
+
+        if !x80BundleNames.contains(bn) {
+            log("\(bn) 是系统自带 bundle，请改用「一键锁定」模式（手动替换只用于 x80 四个国内 bundle）")
+            return false
         }
 
         let fm = FileManager.default
