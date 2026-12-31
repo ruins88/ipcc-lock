@@ -267,6 +267,30 @@ enum LockEngine {
         return candidates.first
     }
 
+    /// 探测 /System/Library/Carrier Bundles/iPhone：沙盒能不能列、Unitel 的真实 bundle 目录叫什么
+    static func systemBundleProbe() -> [String] {
+        let fm = FileManager.default
+        var out: [String] = []
+        do {
+            let names = try fm.contentsOfDirectory(atPath: systemBundleRoot)
+            out.append("系统 bundle 目录可见: \(names.count) 项")
+            let hits = names.filter {
+                let l = $0.lowercased()
+                return l.contains("457") || l.contains("unitel") || l.contains("lao") || l.contains("beeline") || l.contains("etl")
+            }
+            out.append("系统 bundle 老挝相关: \(hits.isEmpty ? "无" : hits.sorted().joined(separator: ", "))")
+        } catch {
+            out.append("系统 bundle 目录列不出: errno \(errno) / \(error.localizedDescription)")
+        }
+        for cand in ["Unitel_la.bundle", "Unitel_la", "45703.bundle", "45703"] {
+            let p = systemBundleRoot + "/" + cand
+            var isDir: ObjCBool = false
+            let e = fm.fileExists(atPath: p, isDirectory: &isDir)
+            out.append("  \(cand): \(e ? (isDir.boolValue ? "存在(目录)" : "存在(文件)") : "不存在")")
+        }
+        return out
+    }
+
     static func stateLines() -> [String] {
         let fm = FileManager.default
         var out: [String] = []
@@ -286,8 +310,7 @@ enum LockEngine {
         } else {
             out.append("Overlay: 未检测到 device+carrier+ 文件")
         }
-        let unitelSys = systemBundleRoot + "/Unitel_la.bundle"
-        out.append("Unitel 系统 bundle: \(fm.fileExists(atPath: unitelSys) ? "存在" : "不存在（\(unitelSys)）")")
+        out.append(contentsOf: systemBundleProbe())
         out.append("QPE/Default.bundle: \(fm.fileExists(atPath: defaultBundlePath) ? "有" : "无")")
         return out
     }
@@ -685,14 +708,28 @@ enum LockEngine {
         }
         log("目标: \(bundle) (mccmnc \(m))")
 
-        // 非 x80 bundle（如 Unitel_la.bundle）：系统自带，不复制、不改写，只把 symlink 指过去
+        // 非 x80 bundle（如 Unitel）：系统自带，不复制、不改写，只把 symlink 指过去。
+        // bundle 目录名按：当前槽 symlink 指向且真实存在 > 候选名单里真实存在的第一个。
         if !x80BundleNames.contains(bundle) {
-            let sys = systemBundleRoot + "/" + bundle
-            guard FileManager.default.fileExists(atPath: sys) else {
-                log("系统里没有 \(bundle)（\(sys)）—— 无法锁定"); return false
+            let fm = FileManager.default
+            var sys: String? = nil
+            let link = bundleLinks + "/Carrier\(slot)Bundle.bundle"
+            if let cur = try? fm.destinationOfSymbolicLink(atPath: link),
+               cur.hasPrefix(systemBundleRoot + "/"), fm.fileExists(atPath: cur) {
+                sys = cur
+                log("当前槽\(slot) symlink 已指向存在的系统 bundle: \(cur)")
             }
-            log("系统自带 bundle: \(sys)（不复制、不修改 overrides / der.pri）")
-            return commit(slot: slot, mccmnc: m, bundlePath: sys, options: options, log: log, systemBundle: true)
+            if sys == nil {
+                for c in [bundle, "Unitel_la", "Unitel_la.bundle", "45703", "45703.bundle"] {
+                    let p = c.hasPrefix("/") ? c : systemBundleRoot + "/" + c
+                    if fm.fileExists(atPath: p) { sys = p; break }
+                }
+            }
+            guard let sysPath = sys else {
+                log("系统里没找到 \(bundle)（试过 \(systemBundleRoot)/\(bundle) 等）—— 无法锁定"); return false
+            }
+            log("系统自带 bundle: \(sysPath)（不复制、不修改 overrides / der.pri）")
+            return commit(slot: slot, mccmnc: m, bundlePath: sysPath, options: options, log: log, systemBundle: true)
         }
 
         if options.bundle {
